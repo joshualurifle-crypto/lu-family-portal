@@ -2050,7 +2050,21 @@ const KA_MS=20000;      // SSE heartbeat
 const GRACE_MS=300000;   // stay "online" this long after a phone drops (app switch / screen lock)
 function rosterOf(){
   return G.players.filter(p=>!p.isAI&&!p.removed)
-    .map(p=>({id:p.id,name:p.name,connected:!!p.connected,avatar:p.avatar||null}));
+    .map(p=>({id:p.id,name:p.name,connected:!!p.connected,live:!!p.live,
+      auto:!!p.auto,left:!!p.left,avatar:p.avatar||null}));
+}
+/* v2.2（2026-12-11 Hold'em 試玩）：座位跟著「這個瀏覽器」走（cid），不是 IP、不是名字。
+   同一支手機重新整理、連點、重掃 QR，都拿回同一個座位。 */
+function seatByCid(cid){ return cid ? G.players.find(x=>!x.isAI&&!x.removed&&x.cid===cid) : null; }
+function seatByToken(t){ return t ? G.players.find(x=>!x.isAI&&!x.removed&&x.token===t) : null; }
+function youInfo(p){
+  if(!p) return null;
+  const r=rosterOf(), k=r.findIndex(x=>x.id===p.id);
+  return {id:p.id,name:p.name,seat:k+1,left:!!p.left,auto:!!p.auto};
+}
+function gameRunning(){
+  return (G.game==="poker"&&G.phase==="play")||(G.game==="mahjong"&&M.phase==="play")
+    ||(G.game==="bridge"&&BR.phase==="play");
 }
 function publicState(){
   return {
@@ -2118,10 +2132,12 @@ function sendTo(c){
   payload.setup={
     humans:G.players.filter(p=>!p.isAI&&!p.removed).length,
     game:G.game,
-    running:(G.game==="poker"&&G.phase==="play")
-      ||(G.game==="mahjong"&&M.phase==="play")
-      ||(G.game==="bridge"&&BR.phase==="play")
+    running:gameRunning(),
+    lastStandings:G.lastStandings||null
   };
+  // 手機：我是誰、坐哪一號。已離座的手機（沒有 token）用 cid 認回自己的位子。
+  if(c.token) payload.you=youInfo(seatByToken(c.token));
+  else if(c.cid){ const q=seatByCid(c.cid); payload.you=q?Object.assign(youInfo(q),{held:true}):null; }
   try{ c.res.write("data: "+JSON.stringify(payload)+"\n\n"); }catch(e){}
 }
 function broadcast(){ clients.forEach(sendTo); }
@@ -2166,22 +2182,27 @@ const server=http.createServer(async (req,res)=>{
     res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-cache",
       "Connection":"keep-alive","X-Accel-Buffering":"no"});
     const token=url.searchParams.get("token")||null;
-    const c={res,token};
+    const cidW=String(url.searchParams.get("cid")||"").slice(0,64)||null;
+    const c={res,token,cid:token?null:cidW};
     clients.push(c);
-    const p=G.players.find(x=>x.token===token);
+    const p=seatByToken(token);
     if(p){ if(p.offTimer){ clearTimeout(p.offTimer); p.offTimer=null; } p.connected=true; p.live=true;
       // 本人回來了 → 位子還他，已經做過的不回捲（CIO 2026-08-23）
-      if(p.auto){ p.auto=false; banner(p.name+" 回來了，位子還他｜"+p.name+" is back."); }
-      reclaimAwaySeats(p);
+      // 自己按「離座」的（left）不算回來 — 要在手機上按「回到我的座位」才還他。
+      if(!p.left){
+        if(p.auto){ p.auto=false; banner(p.name+" 回來了，位子還他｜"+p.name+" is back."); }
+        reclaimAwaySeats(p);
+      }
     }
     sendTo(c); if(p) broadcast();
     // heartbeat: keeps proxies (Render/nginx) from killing an idle stream
     c.ka=setInterval(()=>{ try{ res.write(":ka\n\n"); }catch(e){} }, KA_MS);
     req.on("close",()=>{ clients=clients.filter(x=>x!==c); clearInterval(c.ka);
-      const q=G.players.find(x=>x.token===token);
+      const q=seatByToken(token);
       if(!q) return;
       if(clients.some(x=>x.token===token)) return;      // another tab still open
       q.live=false;                                      // 座位保留，但現在沒有人看著
+      broadcast();                                       // 大螢幕立刻看到「暫離」
       if(q.offTimer) clearTimeout(q.offTimer);
       // GRACE: phone backgrounded / screen locked -> stay seated, don't flip offline
       q.offTimer=setTimeout(()=>{ q.offTimer=null;
@@ -2193,20 +2214,29 @@ const server=http.createServer(async (req,res)=>{
 
   if(req.method==="POST"&&path==="/api/join"){
     const b=await body(req);
-    // resume?
-    if(b.token){ const p=G.players.find(x=>x.token===b.token);
-      if(p) return json(res,{token:p.token,name:p.name}); }
+    const cid=String(b.cid||"").slice(0,64)||null;
+    // 同一個瀏覽器 → 同一個座位：連點、重試、重新整理、關掉再掃都一樣（v2.2）
+    const mine=seatByCid(cid)||seatByToken(b.token);
+    if(mine){
+      if(cid&&!mine.cid) mine.cid=cid;
+      if(mine.left&&b.resume)            // 自己離座的：頁面載入不自動回座，給他按鈕
+        return json(res,{held:true,name:mine.name,you:youInfo(mine)});
+      if(mine.left){ mine.left=false; banner(mine.name+" 回到座位｜"+mine.name+" is back in the seat."); }
+      return json(res,{token:mine.token,name:mine.name,you:youInfo(mine)});
+    }
+    if(b.resume) return json(res,{none:true});
     if(G.game==="poker"&&G.phase!=="lobby") return json(res,{error:"牌局進行中 — 請等這場結束再加入。"},400);
-    const humans=G.players.filter(p=>!p.isAI).length;
+    const humans=G.players.filter(p=>!p.isAI&&!p.removed).length;
     if(humans>=POKER_MAX) return json(res,{error:"Table full ("+POKER_MAX+" max)."},400);
     const name=String(b.name||"").trim().slice(0,14)||("Player "+(humans+1));
     const token=crypto.randomBytes(8).toString("hex");
-    G.players.push({id:crypto.randomBytes(4).toString("hex"),token,isAI:false,name,
+    const np={id:crypto.randomBytes(4).toString("hex"),token,cid,isAI:false,name,
       chips:G.stack,start:G.stack,handsWon:0,hole:[],folded:false,allIn:false,
       bet:0,total:0,need:false,inHand:false,won:false,showName:"",connected:true,
-      avatar:null,wagered:0});
+      avatar:null,wagered:0};
+    G.players.push(np);
     broadcast();
-    return json(res,{token,name});
+    return json(res,{token,name,you:youInfo(np)});
   }
 
   if(req.method==="POST"&&path==="/api/start"){
@@ -2308,35 +2338,44 @@ const server=http.createServer(async (req,res)=>{
 
   if(req.method==="POST"&&path==="/api/leave"){
     const b=await body(req);
-    if(G.game==="bridge"&&BR.phase==="play"&&!BR.handOver){
-      const pi0=G.players.findIndex(x=>x.token===b.token);
-      const s0=BR.seats.findIndex(st=>st.pi===pi0);
+    // v2.2：牌局進行中離座 → 位子保留、電腦代打、標成「已離座」；主持人結束牌局時才清掉。
+    //       沒有牌局在跑 → 直接讓出座位。（中間一手結束、下一手還沒發，也算進行中。）
+    const lp=seatByToken(b.token);
+    if(!lp) return json(res,{ok:1,held:false}); // nothing to free — treat as success
+    const pi=G.players.indexOf(lp);
+    if(G.game==="bridge"&&BR.phase==="play"){
+      const s0=BR.seats.findIndex(st=>st.pi===pi);
       if(s0>=0){
+        lp.left=true;
         if(!BR.seats[s0].auto){ BR.seats[s0].auto=true; BR.seats[s0].autoAway=true;
           brBanner(brName(s0)+" 離開 — 電腦代打｜"+BSEATS[s0]+" left — computer takes over.");
-          broadcast(); brResumeAuto(s0); }
-        return json(res,{ok:1});
+          if(!BR.handOver) brResumeAuto(s0); }
+        broadcast();
+        return json(res,{ok:1,held:true});
       }
     }
-    if(G.game==="mahjong"&&M.phase==="play"&&!M.handOver){
-      const pi=G.players.findIndex(x=>x.token===b.token);
+    if(G.game==="mahjong"&&M.phase==="play"){
       const s=M.seats.findIndex(st=>st.pi===pi);
       if(s>=0){
-        if(!M.seats[s].auto){ M.seats[s].auto=true; M.seats[s].autoAway=true; mjBanner(seatName(s)+" 離開 — 電腦代打。"); broadcast(); mjResumeAuto(s); }
-        return json(res,{ok:1});
+        lp.left=true;
+        if(!M.seats[s].auto){ M.seats[s].auto=true; M.seats[s].autoAway=true; mjBanner(seatName(s)+" 離開 — 電腦代打。");
+          if(!M.handOver) mjResumeAuto(s); }
+        broadcast();
+        return json(res,{ok:1,held:true});
       }
     }
-    const i=G.players.findIndex(x=>x.token===b.token);
-    if(i<0) return json(res,{ok:1}); // nothing to free — treat as success
-    if(G.game==="poker"&&G.phase==="play"&&!G.handOver&&!G.players[i].isAI){
-      G.players[i].auto=true;
-      banner(G.players[i].name+" 離開 — 電腦代打｜left the table, computer takes over.");
+    if(G.game==="poker"&&G.phase==="play"){
+      lp.left=true;
+      if(!lp.auto){
+        lp.auto=true;
+        banner(lp.name+" 離座 — 電腦代打｜left the table, computer plays the seat.");
+        if(!G.handOver&&G.turn===pi) later(300,step);
+      }
       broadcast();
-      if(G.turn===i) later(300,step);
-      return json(res,{ok:1});
+      return json(res,{ok:1,held:true});
     }
-    removeSeat(i,"left the table");
-    return json(res,{ok:1});
+    removeSeat(pi,"left the table");
+    return json(res,{ok:1,held:false});
   }
 
   if(req.method==="POST"&&path==="/api/pace"){
@@ -2371,11 +2410,31 @@ const server=http.createServer(async (req,res)=>{
     broadcast(); return json(res,{ok:1});
   }
 
+  /* v2.2：結束牌局（主持人，全桌）≠ 離座（一個人）。
+     戰績留著（上一場戰績），已離座的位子清掉，電腦代打全部收回，回到大廳可以選下一個遊戲。 */
+  if(req.method==="POST"&&path==="/api/endsession"){
+    if(G.game==="poker"&&G.phase==="play")
+      G.lastStandings={at:Date.now(),game:"poker",players:G.players.filter(p=>!p.removed).map(p=>({
+        name:p.name,isAI:!!p.isAI,chips:p.chips,net:p.chips-p.start,handsWon:p.handsWon||0,left:!!p.left}))};
+    G.seq++;
+    if(M.phase==="play"){ M.phase="idle"; M.seq++; M.claimSeq++; }
+    if(BR.phase==="play"){ BR.phase="idle"; BR.seq++; }
+    G.players=G.players.filter(p=>!p.isAI&&!p.removed&&!p.left);
+    G.players.forEach(p=>{ p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.total=0;
+      p.need=false; p.inHand=false; p.won=false; p.showName=""; p.auto=false; });
+    G.game=null;
+    G.phase="lobby"; G.dealer=-1; G.sb=-1; G.bb=-1; G.stage=0; G.board=[]; G.deck=[];
+    G.curBet=0; G.betsCount=0; G.turn=-1; G.handOver=false; G.banner=""; G.log=[]; G.revealAll=false;
+    broadcast();
+    return json(res,{ok:1});
+  }
+
   if(req.method==="POST"&&path==="/api/reset"){
     const b=await body(req);
     G.seq++;
-    const keep = b.full ? [] : G.players.filter(p=>!p.isAI&&!p.removed);
-    keep.forEach(p=>{ p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.total=0;
+    if(b.full) G.lastStandings=null;
+    const keep = b.full ? [] : G.players.filter(p=>!p.isAI&&!p.removed&&!p.left);
+    keep.forEach(p=>{ p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.total=0; p.auto=false;
       p.need=false; p.inHand=false; p.won=false; p.showName=""; p.handsWon=0; p.removed=false; p.wagered=0; });
     G.players=keep;
     if(b.portal) G.game=null;
@@ -2406,7 +2465,7 @@ const server=http.createServer(async (req,res)=>{
     const b=await body(req);
     const busy=(G.game==="poker"&&G.phase==="play")||(G.game==="mahjong"&&M.phase==="play"&&!M.handOver)
       ||(G.game==="bridge"&&BR.phase==="play"&&!BR.handOver);
-    if(busy) return json(res,{error:"牌局進行中 — 先結束目前這局再換遊戲。"},400);
+    if(busy) return json(res,{error:"牌局進行中 — 先在牌桌按「結束牌局 End session」再換遊戲。"},400);
     G.game=(b.game==="poker"||b.game==="mahjong"||b.game==="bridge")?b.game:null;
     if(G.game!=="mahjong"&&M.phase==="play"){ M.phase="idle"; M.seq++; M.claimSeq++; }
     if(G.game!=="bridge"&&BR.phase==="play"){ BR.phase="idle"; BR.seq++; }
@@ -2655,6 +2714,16 @@ const PORTAL_CSS=`
 .gameCard h2{font-size:1.35rem;margin:8px 0 4px;}
 .gameCard .gcsub{color:var(--mut);font-size:.8rem;}
 .gameCard .live{display:inline-block;margin-top:7px;font-size:.68rem;letter-spacing:.1em;background:var(--felt);color:#fff;border-radius:6px;padding:2px 8px;}
+.gameCard .live.sel{background:#eee7d8;color:var(--mut);}
+.pl li.off{opacity:.42;background:repeating-linear-gradient(135deg,transparent 0 8px,rgba(0,0,0,.03) 8px 16px);}
+.pl li.off .pnm{text-decoration:line-through;}
+.pl li.me{background:#fff8e6;box-shadow:inset 3px 0 0 var(--gold);}
+.badge.away{background:#c08a2e;} .badge.bot{background:#7a86a0;} .badge.left{background:#8c2f2f;}
+.badge.you{background:var(--gold);color:#3d2f10;font-weight:700;}
+.youChip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fff;border:1px solid var(--line);border-left:4px solid var(--gold);border-radius:0 11px 11px 0;padding:9px 12px;margin-bottom:12px;font-size:.95rem;}
+.youChip .youTag{background:var(--gold);color:#3d2f10;border-radius:6px;padding:2px 8px;font-weight:800;font-size:.78rem;letter-spacing:.04em;}
+.youChip .renBtn{margin-left:auto;border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 11px;font-size:.85rem;cursor:pointer;}
+.youChip .ystat{font-size:.78rem;color:#8c2f2f;font-weight:700;}
 `;
 const PORTAL_BODY=`
   <h1 class="disp">盧家遊樂園 · Lu Family Game Portal <span class="codeChip" id="tableCode">—</span></h1>
@@ -2676,6 +2745,7 @@ const PORTAL_BODY=`
       <h3 class="disp">已入座 Players <span style="font-size:.72rem;color:var(--mut);font-weight:400">— 座位順序就是入座順序（麻將、橋牌照這個排）</span></h3>
       <ul class="pl" id="portalList"></ul>
       <div class="sub" id="portalSeatHint" style="margin:2px 0 0"></div>
+      <button class="tbtn hidden" id="lastStBtn" style="margin-top:8px" onclick="openStats()">上一場戰績 Last standings</button>
       <div class="gameCards">
         <div class="gameCard" id="gcPoker" onclick="api('/api/portal',{game:'poker'})">
           <div class="big">🃏</div><h2>德州撲克</h2>
@@ -2719,7 +2789,8 @@ function renderSetup(list,host){
   var need4=(g==="mahjong"||g==="bridge");
   var txt="", go=null, label="";
   if(running){ txt="\u724c\u5c40\u9032\u884c\u4e2d \u2014 "+(GAME_LABEL[g]||"")+"\uff0c\u5207\u5230\u300c3 \u00b7 \u724c\u684c\u300d\u770b\u724c";
-    label="\u56de\u724c\u684c \u2192"; go=function(){ setView(3); }; }
+    label=host? "\u56de\u724c\u684c \u2192" : "\u53bb\u724c\u684c Go to table \u2192";
+    go=host? function(){ setView(3); } : function(){ pView(3); }; }
   else if(!n){ txt="\u7b49\u5bb6\u4eba\u7528\u624b\u6a5f\u6383\u4e0a\u9762\u7684 QR \u2014 \u6383\u5b8c\u540d\u5b57\u6703\u51fa\u73fe\u5728\u9019\u4e00\u5217"; }
   else if(!g){ txt=n+" \u4eba\u5165\u5ea7\u3002\u7528 \u25b2\u25bc \u6392\u597d\u5ea7\u4f4d\uff0c\u7136\u5f8c\u9ede\u4e0b\u9762\u7684\u904a\u6232\u5361"; }
   else {
@@ -2732,7 +2803,8 @@ function renderSetup(list,host){
     if(g!=="poker") txt+="\u8981\u6539\u5e95\u53f0\u3001\u7c4c\u78bc\u9019\u4e9b\u8a2d\u5b9a\uff0c\u5207\u5230\u300c2 \u00b7 \u8a2d\u5b9a\u300d\u3002";
   }
   hintEl.textContent=txt;
-  if(host&&go){ goEl.classList.remove("hidden"); goEl.textContent=label; goEl.onclick=go; }
+  var showGo = go && (host || running);
+  if(showGo){ goEl.classList.remove("hidden"); goEl.textContent=label; goEl.onclick=go; }
   else goEl.classList.add("hidden");
 }
 const joinUrl2=location.origin+"/join";
@@ -2746,12 +2818,19 @@ function renderPortal(){
   const host=(typeof IS_HOST!=="undefined")&&IS_HOST;
   document.getElementById("portalList").innerHTML= list.length
     ? list.map(function(p,i){
-        return '<li>'
+        var you=window.__you, isMe=!!(you&&you.id===p.id&&!you.held);
+        var off=(p.connected===false);
+        var st = p.left ? ' <span class="badge left">\u5df2\u96e2\u5ea7 left</span>' : '';
+        if(p.auto) st+=' <span class="badge bot">\u96fb\u8166\u4ee3\u6253 bot playing</span>';
+        if(off) st+=' <span class="badge off">\u96e2\u7dda offline</span>';
+        else if(p.live===false&&!p.left) st+=' <span class="badge away">\u66ab\u96e2 away</span>';
+        return '<li class="'+(off?'off':'')+(isMe?' me':'')+'">'
           +'<span class="seatNo">'+(i+1)+'</span>'
           +(p.avatar?'<span class="av" style="background-image:url('+p.avatar+')"></span>':'\u{1F4F1}')
-          +' '+pEsc(p.name)
+          +' <span class="pnm">'+pEsc(p.name)+'</span>'
+          +(isMe?' <span class="badge you">You</span>':'')
           +(i<4?' <span class="seatTag">'+SEATN[i]+'</span>':'')
-          +(p.connected===false?' <span class="badge off">offline</span>':'')
+          +st
           +(host?' <span class="seatMove">'
               +'<button onclick="seatMove(&#39;'+p.id+'&#39;,&#39;up&#39;)" '+(i===0?'disabled':'')+'>\u25b2</button>'
               +'<button onclick="seatMove(&#39;'+p.id+'&#39;,&#39;down&#39;)" '+(i===list.length-1?'disabled':'')+'>\u25bc</button>'
@@ -2766,17 +2845,22 @@ function renderPortal(){
              : "\u8981\u79fb\u9664\u4eba\uff0c\u8acb\u5728\u5927\u87a2\u5e55\u7684\u5927\u5ef3\u64cd\u4f5c")
     : "";
   const g=(typeof GAME==="undefined")?null:GAME;
-  document.getElementById("gcPoker").classList.toggle("on",g==="poker");
-  document.getElementById("gcMahjong").classList.toggle("on",g==="mahjong");
-  document.getElementById("gcPokerLive").classList.toggle("hidden",g!=="poker");
-  document.getElementById("gcMahjongLive").classList.toggle("hidden",g!=="mahjong");
-  document.getElementById("gcBridge").classList.toggle("on",g==="bridge");
-  document.getElementById("gcBridgeLive").classList.toggle("hidden",g!=="bridge");
+  const run=!!((window.__setup||{}).running);
+  // LIVE 只在牌局真的在跑；只是選了遊戲 → 「已選」（v2.2）
+  [["poker","gcPoker","gcPokerLive"],["mahjong","gcMahjong","gcMahjongLive"],["bridge","gcBridge","gcBridgeLive"]].forEach(function(r){
+    var on=(g===r[0]), lv=document.getElementById(r[2]);
+    document.getElementById(r[1]).classList.toggle("on",on);
+    lv.classList.toggle("hidden",!on);
+    lv.classList.toggle("sel",on&&!run);
+    lv.textContent = run ? "進行中 LIVE" : "已選 selected";
+  });
+  const GN={poker:"德州撲克",mahjong:"台灣麻將",bridge:"橋牌"};
   document.getElementById("portalSub").textContent =
-    g==="poker" ? "德州撲克進行中 — 切到 3 · 牌桌繼續"
-    : g==="mahjong" ? "台灣麻將進行中 — 切到 3 · 牌桌繼續"
-    : g==="bridge" ? "橋牌進行中 — 切到 3 · 牌桌繼續"
+    (g&&run) ? GN[g]+"進行中 — 切到 3 · 牌桌繼續"
+    : g ? GN[g]+"已選，還沒開始"
     : "手機掃碼入座 — 全家同一個入口，在這裡選遊戲";
+  var ls=document.getElementById("lastStBtn");
+  if(ls) ls.classList.toggle("hidden",!(host&&!run&&(window.__setup||{}).lastStandings));
 }
 `;
 
@@ -3005,7 +3089,7 @@ border-radius:13px;padding:8px 9px;box-shadow:0 3px 10px rgba(0,0,0,.18);}
     <button class="tbtn on" id="btnPace" onclick="api('/api/pace')">Pace: Relaxed</button>
     <button class="tbtn" id="btnReveal" onclick="api('/api/reveal')">Teaching reveal: Off</button>
     <button class="tbtn" onclick="openStats()">Standings</button>
-    <button class="tbtn" onclick="if(confirm('Start a new session? Players stay seated — chips and stats reset when you press Start.'))api('/api/reset')">New session</button>
+    <button class="tbtn" style="color:#8c2f2f" onclick="if(confirm('結束牌局 End the session for everyone?\\n\\n• 全部人回大廳，可以選下一個遊戲\\n• 戰績保留（上一場戰績）\\n• 已離座的位子會清掉'))api('/api/endsession')">結束牌局 End session</button>
   </div>
   <div class="tableWrap" id="tableWrap">
     <div class="felt"></div>
@@ -3227,6 +3311,7 @@ function render(){
     if(p.isAI)b.push('<span class="badge ai">AI</span>');
     if(p.removed)b.push('<span class="badge off">LEFT</span>');
     else if(!p.connected)b.push('<span class="badge off">offline</span>');
+    if(!p.isAI&&!p.removed&&p.auto)b.push('<span class="badge ai">'+(p.left?'離座 · 電腦代打':'電腦代打')+'</span>');
     if(p.folded&&!p.removed)b.push('<span class="badge fold">FOLD</span>');
     else if(p.allIn)b.push('<span class="badge allin">ALL-IN</span>');
     if(p.won&&S.handOver)b.push('<span class="badge win">WIN</span>');
@@ -3254,6 +3339,19 @@ function seatPos(i,n){
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function openStats(){
   const tb=document.getElementById("statsBody"); tb.innerHTML="";
+  const ls=(window.__setup||{}).lastStandings;
+  const h3=document.querySelector("#statsPanel h3");
+  if(!(GAME==="poker"&&S&&S.phase==="play")&&ls){
+    h3.textContent="上一場戰績 Last session standings";
+    ls.players.forEach(p=>{
+      tb.innerHTML+='<tr><td>'+esc(p.name)+(p.isAI?' 🤖':'')+(p.left?' (left)':'')+'</td><td>'+p.chips+'</td>'
+       +'<td class="'+(p.net>=0?'pos':'neg')+'">'+(p.net>=0?'+':'')+p.net+'</td><td>'+p.handsWon+'</td><td></td></tr>';
+    });
+    document.getElementById("statsPanel").classList.remove("hidden");
+    return;
+  }
+  h3.textContent="Session standings";
+  if(!S||!S.players) return;
   S.players.forEach(p=>{
     tb.innerHTML+='<tr><td>'+p.name+(p.isAI?' 🤖':'')+'</td><td>'+p.chips+'</td>'
      +'<td class="'+(p.net>=0?'pos':'neg')+'">'+(p.net>=0?'+':'')+p.net+'</td>'
@@ -3616,11 +3714,18 @@ display:flex;gap:8px;align-items:center;justify-content:center;box-shadow:0 -3px
 .eqBar i{display:block;height:100%;background:var(--felt);}
 </style></head><body><div class="wrap">
 
+<div id="youChip" class="youChip hidden">
+  <span class="youTag">You</span><b id="youSeat"></b><span id="youName"></span><span class="ystat" id="youStat"></span>
+  <button class="renBtn" onclick="rename()">✎ 改名 Rename</button>
+</div>
+
 <div id="join">
   <h1 class="disp">加入盧家遊樂園</h1>
   <div class="sub">你的牌只在這支手機上 · 撲克 + 台灣麻將同一個座位</div>
+  <div class="youChip hidden" id="heldBox"></div>
   <input type="text" id="nm" placeholder="Your name" maxlength="14">
-  <button class="joinBtn" onclick="join()">Sit down</button>
+  <button class="joinBtn" id="joinBtn" onclick="join()">Sit down</button>
+  <div class="sub" id="watchLine" style="margin-top:10px"></div>
   <div class="sub" id="joinErr" style="color:var(--warn);margin-top:10px"></div>
   <button class="tbtn hidden" id="clearSeatBtn" style="margin-top:8px"
     onclick="clearSeat()">This phone has a saved seat — clear it</button>
@@ -3751,16 +3856,57 @@ const IS_HOST=false;  // 手機只看，不能移除別人
 let token=localStorage.getItem("pk_token")||null, myName=localStorage.getItem("pk_name")||"";
 let S=null, ME=null, coachOn=true, es=null, wasMyTurn=false;
 let GAME=null, MJME=null, mjSel=null, rackTiles=[], wasClaim=false, BRME=null;
-
+/* v2.2：這個瀏覽器的固定身分（cid）。同一支手機 → 同一個座位；兩支手機 → 兩個座位。 */
+function newCid(){ try{ if(window.crypto&&crypto.randomUUID) return crypto.randomUUID(); }catch(e){}
+  return Date.now().toString(36)+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2); }
+let pkCid=null;
+try{ pkCid=localStorage.getItem("pk_cid"); if(!pkCid){ pkCid=newCid(); localStorage.setItem("pk_cid",pkCid); } }catch(e){ pkCid=pkCid||newCid(); }
+let joining=false, watchEs=null;
+function setJoinBusy(b){ joining=b; const x=document.getElementById("joinBtn"); if(x){ x.disabled=b; x.style.opacity=b?0.55:1; } }
 async function join(){
-  const nm=document.getElementById("nm").value.trim();
-  const r=await fetch("/api/join",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({name:nm,token})}).then(x=>x.json());
-  if(r.error){document.getElementById("joinErr").textContent=r.error;return;}
-  token=r.token; myName=r.name;
-  localStorage.setItem("pk_token",token); localStorage.setItem("pk_name",myName);
-  connect();
+  if(joining) return;                       // 連點、重試都只送一次
+  setJoinBusy(true);
+  try{
+    const nm=document.getElementById("nm").value.trim();
+    const r=await fetch("/api/join",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name:nm,token,cid:pkCid})}).then(x=>x.json());
+    if(r.error){document.getElementById("joinErr").textContent=r.error;return;}
+    seated(r);
+  }catch(e){ document.getElementById("joinErr").textContent="連線失敗，再按一次｜Network error — tap again."; }
+  finally{ setJoinBusy(false); }
 }
+function seated(r){
+  token=r.token; myName=r.name; window.__you=r.you||null;
+  localStorage.setItem("pk_token",token); localStorage.setItem("pk_name",myName);
+  closeWatch(); connect();
+}
+/* 沒有座位時：手機也看得到大廳現在的狀態（遊戲、LIVE、自己被保留的位子） */
+function openWatch(){
+  closeWatch();
+  watchEs=new EventSource("/events?cid="+encodeURIComponent(pkCid));
+  watchEs.onmessage=function(e){ const d=JSON.parse(e.data); paintJoin(d); };
+}
+function closeWatch(){ if(watchEs){ try{watchEs.close();}catch(e){} watchEs=null; } }
+function paintJoin(d){
+  const su=d.setup||{}, GN={poker:"德州撲克",mahjong:"台灣麻將",bridge:"橋牌"};
+  document.getElementById("watchLine").textContent=
+    "大廳現在｜Lobby now: "+(su.game? GN[su.game]+(su.running?" · 進行中 LIVE":" · 已選，還沒開始") : "還沒選遊戲 no game selected")
+    +" · "+(su.humans||0)+" 人入座";
+  const y=d.you, hb=document.getElementById("heldBox"), bt=document.getElementById("joinBtn"), nm=document.getElementById("nm");
+  if(y){
+    hb.classList.remove("hidden");
+    hb.innerHTML='<span class="youTag">You</span><b>Seat '+y.seat+'</b> '+pesc(y.name)
+      +(y.auto?' <span class="ystat">電腦代打中 · bot is playing your seat</span>':' <span class="ystat">已離座 · seat held</span>');
+    bt.textContent="回到我的座位 Take my seat back"; nm.classList.add("hidden");
+  } else {
+    hb.classList.add("hidden"); hb.innerHTML="";
+    bt.textContent="Sit down"; nm.classList.remove("hidden");
+  }
+}
+/* 另一個分頁按了離座 → 這個分頁也跟著離座，不會偷偷把位子搶回來 */
+window.addEventListener("storage",function(e){
+  if(e.key==="pk_token"&&!e.newValue&&token){ clearSeat(); }
+});
 /* ---- stay-online: reconnect after app switch / screen lock ---- */
 let esRetry=null, wakeLock=null;
 async function keepAwake(){
@@ -3785,7 +3931,10 @@ function openES(){
   es.onerror=function(){ if(esRetry) return;
     esRetry=setTimeout(function(){ esRetry=null; openES(); },2000); };
   es.onmessage=e=>{const d=JSON.parse(e.data); GAME=d.game; S=d.pub; MEIN=d.me;
-    window.__code=d.code; window.__setup=d.setup; pRender(); };
+    window.__code=d.code; window.__setup=d.setup; window.__you=d.you||null;
+    if(token&&!d.you){ clearSeat("主持人已經把你的位子清掉了 — 再按一次入座｜Your seat was cleared — sit down again."); return; }
+    if(d.you&&d.you.name&&d.you.name!==myName){ myName=d.you.name; localStorage.setItem("pk_name",myName); }
+    pRender(); };
 }
 let PV=0, pLastAuto="", MEIN=null;
 function pView(n){ PV=n; pRender(); }
@@ -3798,15 +3947,17 @@ function coachLabel(){ return "Coach: "+({adv:"進階 Advanced",basic:"教學 Ba
 function pRender(){
   if(!S) return;
   const noGame=(GAME===null||GAME===undefined);
-  const auto=noGame?1:3;
+  const running=!!((window.__setup||{}).running);
+  const auto=(noGame||!running)?1:3;              // 開局了才去牌桌；只選了遊戲 → 留在大廳
   const akey=(GAME||"none")+"|"+auto;
-  if(akey!==pLastAuto){ pLastAuto=akey; PV=0; }   // game starts/ends/changes -> snap back
+  if(akey!==pLastAuto){ pLastAuto=akey; PV=0; }   // 主持人一開始 → 自動跳到牌桌
   let L=PV||auto;
-  if(noGame&&L===3) L=1;
+  if((noGame||!running)&&L===3) L=1;
+  paintYou();
   document.body.classList.toggle("mj",GAME==="mahjong"&&L===3);
   document.getElementById("pBar").classList.remove("hidden");
   ["P1","P2","P3"].forEach(function(id,k){ const b=document.getElementById(id);
-    b.classList.toggle("on",L===k+1); b.disabled=(k===2&&noGame); });
+    b.classList.toggle("on",L===k+1); b.disabled=(k===2&&(noGame||!running)); });
   document.getElementById("portalWait").classList.toggle("hidden",L!==1);
   document.getElementById("pSeat").classList.toggle("hidden",L!==2);
   document.getElementById("play").classList.toggle("hidden",!(L===3&&GAME==="poker"));
@@ -3858,14 +4009,22 @@ function transfer(){
     body:JSON.stringify({token,toId:others[pick-1].p.id,amount:amt})})
     .then(r=>r.json()).then(j=>{if(j.error)alert(j.error);});
 }
+function paintYou(){
+  const y=window.__you, ch=document.getElementById("youChip");
+  if(!token||!y){ ch.classList.add("hidden"); return; }
+  ch.classList.remove("hidden");
+  document.getElementById("youSeat").textContent="Seat "+y.seat;
+  document.getElementById("youName").textContent=y.name;
+  document.getElementById("youStat").textContent= y.auto? "電腦代打中 bot playing" : "";
+}
 function rename(){
-  if(!S||!ME) return;
-  const cur=S.players[ME.seat]?S.players[ME.seat].name:"";
-  const nm=prompt("New name:",cur);
+  if(!token) return;
+  const cur=(window.__you&&window.__you.name)||myName||"";
+  const nm=prompt("改名 New name:",cur);
   if(!nm||!nm.trim()) return;
   fetch("/api/rename",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({token,name:nm.trim()})}).then(r=>r.json()).then(j=>{
-      if(j.error)alert(j.error); else localStorage.setItem("pk_name",j.name); });
+      if(j.error)alert(j.error); else { myName=j.name; localStorage.setItem("pk_name",j.name); } });
 }
 function act(a,to){
   fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -3928,18 +4087,25 @@ function paint(){
   document.getElementById("pubLine").textContent=S.banner||"";
 }
 function leaveTable(){
-  if(!confirm("Leave the table and free your seat? Your chips leave with you.")) return;
+  const live=!!((window.__setup||{}).running);
+  if(!confirm(live
+    ? "離座 Leave the table?\\n\\n牌局進行中：電腦先幫你打這個位子，籌碼留著。\\n想回來 → 按「回到我的座位」。主持人結束牌局時位子才會清掉。"
+    : "離座 Leave the table and free your seat?")) return;
   fetch("/api/leave",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({token})}).catch(()=>{}).finally(()=>{ clearSeat(); });
 }
-function clearSeat(){
-  localStorage.removeItem("pk_token"); localStorage.removeItem("pk_name");
-  token=null; myName=""; S=null; ME=null;
+function clearSeat(msg){
+  localStorage.removeItem("pk_token");
+  token=null; S=null; ME=null; window.__you=null; PV=0; pLastAuto="";
   if(es){ try{es.close();}catch(e){} es=null; }
-  document.getElementById("play").classList.add("hidden");
+  ["play","portalWait","pSeat","mjPlay","brPlay","pBar","youChip"].forEach(function(id){
+    const e=document.getElementById(id); if(e) e.classList.add("hidden"); });
+  document.body.classList.remove("mj","br");
   document.getElementById("join").classList.remove("hidden");
   document.getElementById("clearSeatBtn").classList.add("hidden");
-  document.getElementById("joinErr").textContent="";
+  document.getElementById("joinErr").textContent=msg||"";
+  if(myName) document.getElementById("nm").value=myName;
+  openWatch();
 }
 function pickAv(){ document.getElementById("avFile").click(); }
 document.getElementById("avFile").addEventListener("change",function(){
@@ -4331,14 +4497,14 @@ function mjPaint(){
   if((MJME.flowers||[]).length) mm+='<span>花：</span>'+MJME.flowers.map(function(t){return mtile(t,true);}).join("");
   document.getElementById("mjMine").innerHTML=mm;
 }
-if(token){ // try resume
-  document.getElementById("clearSeatBtn").classList.remove("hidden");
-  fetch("/api/join",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({token})}).then(r=>r.json()).then(r=>{
-      if(r.token){token=r.token;connect();}
-      else document.getElementById("joinErr").textContent="Saved seat not found — join fresh below, or clear the saved seat.";
-    }).catch(()=>{});
-}
+// 頁面載入：用 token 或 cid 認回座位；不會因為載入就多開一個位子（resume 不建立新座位）
+if(myName) document.getElementById("nm").value=myName;
+openWatch();
+fetch("/api/join",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({token,cid:pkCid,resume:true})}).then(r=>r.json()).then(r=>{
+    if(r.token) seated(r);
+    else if(token){ localStorage.removeItem("pk_token"); token=null; }
+  }).catch(()=>{});
 </script></body></html>`;
 
 /* ================= START ================= */
