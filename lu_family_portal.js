@@ -3042,6 +3042,7 @@ border-radius:13px;padding:8px 9px;box-shadow:0 3px 10px rgba(0,0,0,.18);}
   </div>
   <button class="miniBtn" onclick="setView(0)">Auto</button>
   <span class="peek hidden" id="peekLbl">手動檢視中 — 牌局照常進行</span>
+  <a class="miniBtn" href="/join" style="text-decoration:none;display:inline-flex;align-items:center;margin-left:auto">我的牌 / My cards</a>
 </div>
 
 <div id="portal">${PORTAL_BODY}</div>
@@ -3713,6 +3714,10 @@ display:flex;gap:8px;align-items:center;justify-content:center;box-shadow:0 -3px
 .eqBar{height:7px;border-radius:4px;background:#e4ddc9;overflow:hidden;margin:7px 0 2px;}
 .eqBar i{display:block;height:100%;background:var(--felt);}
 </style></head><body><div class="wrap">
+
+<div style="display:flex;justify-content:flex-end;margin:4px 0 10px">
+  <a class="tbtn" href="/" style="text-decoration:none;display:inline-flex;align-items:center">主持大廳 / Host lobby</a>
+</div>
 
 <div id="youChip" class="youChip hidden">
   <span class="youTag">You</span><b id="youSeat"></b><span id="youName"></span><span class="ystat" id="youStat"></span>
